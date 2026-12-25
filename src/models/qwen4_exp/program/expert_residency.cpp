@@ -649,6 +649,34 @@ ExpertResidency::FrameLease ExpertResidency::lend(std::uint32_t count, cudaStrea
     }
     const auto first = controller_->choose_run(count, {});
     if (!first) { throw std::logic_error("expert residency: no run of frames to lend"); }
+    if (homes_) {
+        // Promise every write-back slot before anything moves. A refusal half way through the loop below
+        // cannot be undone: experts already on their way out (kWritingBack) have neither a frame entry nor
+        // a RAM slot entry left, and the give-back refills frames whose expert has no other copy. The next
+        // call then reads address 0 (cudaErrorIllegalAddress, Xid 31; upstream issue #4). lendable() cannot
+        // rule it out: the capacity cut may evict experts beyond the run, which it does not count. So a
+        // trial on a copy of the bookkeeping names exactly the experts that leave; those with a RAM copy
+        // are promised first, so that no slot of theirs is reclaimed for another expert of the run.
+        CacheController trial = *controller_;
+        std::vector<CacheController::Command> moves;
+        std::vector<std::uint32_t> leaving;
+        trial.lend(*first, count, moves, &leaving, /*allow_writeback_evict=*/true);
+        const partial::Residency::Score score = [this](std::uint32_t key) { return controller_->policy().score(key); };
+        const auto promise = [&](bool with_copy) {
+            for (const std::uint32_t key : leaving) {
+                if (homes_->frame(key) < 0 || homes_->in_ram(key) != with_copy) { continue; }
+                if (!homes_->reserve_eviction(key, &score)) { return false; }
+            }
+            return true;
+        };
+        if (!promise(true) || !promise(false)) {
+            // Nothing has moved. Copies reclaimed on the way belonged to experts that keep their frame.
+            homes_->clear_reservations();
+            refresh_slot_tables();
+            if (slots_dirty_) { upload_slot_table(compute); }
+            throw std::runtime_error("expert residency: no RAM slot available for frame-lend write-back");
+        }
+    }
     commands_.clear();
     // Several leases may be out at once (an image's handoff beside the wide calls' lease): the
     // displaced experts of all of them come back as the last one returns.
