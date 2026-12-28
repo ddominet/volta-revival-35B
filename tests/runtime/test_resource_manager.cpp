@@ -3709,6 +3709,171 @@ void test_pinned_prefixes_are_not_in_the_ageing_pool() {
     require(turnovers > 2.99 && turnovers < 3.01, "pinned prefixes slowed the ageing clock");
 }
 
+// A finished proven conversation pushed past the 3/4 cap by newer proven conversations keeps its
+// age instead of restarting from 0, and yields to a live agent's small turn or endpoint capture
+// before any fresh unproven checkpoint of a live agent is touched.
+void test_demoted_proven_conversation_keeps_age_and_yields_to_live_agent() {
+    // 100 bytes total -> 3/4 cap is 75 bytes. Each conversation takes 25 bytes, so 4 proven
+    // conversations (100 bytes > 75) demote the oldest one.
+    Fixture f(100);
+    auto make_proven = [&](std::uint32_t seed, std::uint32_t len, bool leave_active = false) {
+        const Base turn1{.tokens = run(seed, len)};
+        const auto p1 = f.program.add(turn1.tokens, {f.program.host_block(25)}, Role::Continuation);
+        const auto owner = f.publish(p1);
+        const Base turn2{.tokens = run(seed, len + 20)};
+        require(f.begin(turn2, p1, {&p1, 1}) == owner && f.cache.retention(owner).reused,
+                "fixture: conversation did not become proven");
+        if (!leave_active) { f.cache.finish(f.program, owner, turn2, ++f.next_order); }
+        return std::pair{owner, p1};
+    };
+
+    const auto [dead1_owner, dead1] = make_proven(10'000, 27'000);
+    // Advance unproven_turnovers_ while dead1 is proven so we can verify its age is not reset.
+    {
+        const Base probe{.tokens = run(900'000, 500)};
+        const auto admission = f.cache.capture_admission(f.program, 0, probe, 500);
+        (void)f.cache.begin_reclaim(f.program, admission);
+    }
+    const auto age_before = f.cache.unproven_age(dead1);
+    require(age_before && *age_before > 0, "fixture: clock did not advance before demotion");
+
+    const auto [dead2_owner, dead2] = make_proven(20'000, 27'000);
+    const auto [live1_owner, live1] = make_proven(30'000, 20'000);
+    // Fourth proven conversation pushes proven Host bytes to 100 > 75 -> demotes dead1.
+    const auto [live2_owner, live2] = make_proven(40'000, 20'000, true);
+    require(!f.cache.retention(dead1_owner).reused, "oldest proven conversation was not demoted");
+    require(f.cache.retention(dead2_owner).reused && f.cache.retention(live1_owner).reused &&
+                f.cache.retention(live2_owner).reused,
+            "newer proven conversations lost protection");
+    const auto age_after = f.cache.unproven_age(dead1);
+    require(age_after && *age_after == *age_before,
+            "balance_reused() reset the demoted conversation's age to 0");
+
+    // A live agent's small endpoint capture (only 300 tokens past its prompt) evicts dead1 (27K)
+    // instead of being refused.
+    const Base live2_turn{.tokens = run(40'000, 20'000)};
+    const auto admission = f.cache.capture_admission(f.program, live2_owner, live2_turn, 20'300);
+    auto decision        = f.cache.begin_reclaim(f.program, admission);
+    const auto victims =
+        f.cache.host_victims(f.program, 25, std::nullopt, {}, {}, admission, &decision);
+    require(victims && *victims == std::vector<Handle>{dead1},
+            "a live agent's small endpoint capture could not evict a demoted 27K conversation");
+}
+
+// Reusing a demoted conversation before it is evicted clears its demoted state and restores
+// protection.
+void test_demoted_conversation_revives_on_reuse() {
+    Fixture f(100);
+    auto make_proven = [&](std::uint32_t seed) {
+        const auto p1 = f.program.add(run(seed, 2'000), {f.program.host_block(25)}, Role::Continuation);
+        const auto owner = f.publish(p1);
+        const Base turn2{.tokens = run(seed, 2'100)};
+        require(f.begin(turn2, p1, {&p1, 1}) == owner, "fixture: reuse failed");
+        f.cache.finish(f.program, owner, turn2, ++f.next_order);
+        return std::pair{owner, p1};
+    };
+    const auto [o1, p1] = make_proven(10'000);
+    const auto [o2, p2] = make_proven(20'000);
+    const auto [o3, p3] = make_proven(30'000);
+    const auto [o4, p4] = make_proven(40'000);
+    require(!f.cache.retention(o1).reused, "fixture: o1 was not demoted");
+
+    // Reuse o1 before anything evicts it: o1 revives, and o2 (now oldest) is demoted instead.
+    const Base turn3{.tokens = run(10'000, 2'200)};
+    require(f.begin(turn3, p1, {&p1, 1}) == o1 && f.cache.retention(o1).reused,
+            "reusing a demoted conversation did not restore protection");
+    require(!f.cache.retention(o2).reused, "o2 was not demoted when o1 revived");
+
+    const Base turn4{.tokens = run(40'000, 2'100)};
+    const auto admission = f.cache.capture_admission(f.program, o4, turn4, 2'300);
+    auto decision        = f.cache.begin_reclaim(f.program, admission);
+    const auto victims =
+        f.cache.host_victims(f.program, 25, std::nullopt, {}, {}, admission, &decision);
+    require(victims && *victims == std::vector<Handle>{p2},
+            "revived conversation was evicted instead of the newly demoted o2");
+}
+
+// When one large fresh unproven entry frees enough alone (making single-action `alone == true`),
+// smaller demoted entries that together free enough must still be combined instead of refusing.
+void test_multiple_demoted_entries_combine_when_larger_fresh_unproven_exists() {
+    Fixture h(160); // 3/4 cap = 120
+    auto make_proven = [&](std::uint32_t seed, std::size_t bytes) {
+        const auto p = h.program.add(run(seed, 5'000), {h.program.host_block(bytes)}, Role::Continuation);
+        const auto owner = h.publish(p);
+        const Base turn2{.tokens = run(seed, 5'100)};
+        require(h.begin(turn2, p, {&p, 1}) == owner, "fixture: reuse failed");
+        h.cache.finish(h.program, owner, turn2, ++h.next_order);
+        return std::pair{owner, p};
+    };
+    const auto [hd1_o, hd1]     = make_proven(10'000, 15);
+    const auto [hd2_o, hd2]     = make_proven(20'000, 15);
+    const auto [hkeep_o, hkeep] = make_proven(30'000, 106); // 136>120 -> demotes hd1 & hd2
+    (void)hkeep;
+    require(!h.cache.retention(hd1_o).reused && !h.cache.retention(hd2_o).reused &&
+                h.cache.retention(hkeep_o).reused,
+            "fixture: expected hd1 and hd2 demoted");
+    const auto fresh = h.program.add(run(50'000, 10'000), {h.program.host_block(24)}, Role::Continuation);
+    h.publish(fresh); // 15+15+106+24 = 160 (full)
+    // A small write (gain 400 tokens) needs 24 bytes: `fresh` frees 24 alone (loss 10K >= 400),
+    // while hd1 (15) + hd2 (15) = 30 bytes at zero loss. Must combine hd1 + hd2 and keep `fresh`.
+    const Base req{.tokens = run(60'000, 400)};
+    const auto admission = h.cache.capture_admission(h.program, 0, req, 400);
+    auto decision        = h.cache.begin_reclaim(h.program, admission);
+    const auto victims =
+        h.cache.host_victims(h.program, 24, std::nullopt, {}, {}, admission, &decision);
+    require(victims && victims->size() == 2 &&
+                std::find(victims->begin(), victims->end(), hd1) != victims->end() &&
+                std::find(victims->begin(), victims->end(), hd2) != victims->end(),
+            "smaller demoted entries were not combined when a larger fresh unproven entry existed");
+}
+
+// A live proven continuation (Turn 2..6 prompt or endpoint) may displace an older inactive proven
+// conversation even while proven usage is below the 3/4 cap, ahead of cannibalizing another live
+// agent's fresh unproven endpoint, and without touching an active or newer proven conversation.
+void test_live_proven_continuation_displaces_older_inactive_proven_before_fresh_endpoint() {
+    // 100 bytes total -> 3/4 cap is 75 bytes. Put 2 proven conversations totaling 60 bytes (<= 75,
+    // so balance_reused() does NOT demote dead_old) plus a 20-byte fresh endpoint on live1 and
+    // 20 bytes on live2 = 100 bytes full.
+    Fixture f(100);
+    // Dead finished conversation from an earlier round (25 bytes, proven, inactive).
+    const auto dead_pt = f.program.add(run(10'000, 27'000), {f.program.host_block(25)}, Role::Continuation);
+    const auto dead_o  = f.publish(dead_pt);
+    const Base dead_t2{.tokens = run(10'000, 27'020)};
+    require(f.begin(dead_t2, dead_pt, {&dead_pt, 1}) == dead_o, "fixture: dead reuse");
+    f.cache.finish(f.program, dead_o, dead_t2, ++f.next_order);
+
+    // Live agent 1: proven at 18K (15 bytes) plus a fresh unproven Turn 2 endpoint (20 bytes,
+    // small 100-token delta past 18K).
+    const auto l1_base = f.program.add(run(20'000, 18'000), {f.program.host_block(15)}, Role::InputReplay);
+    const auto l1_o    = f.publish(l1_base);
+    const Base l1_t2{.tokens = run(20'000, 18'100)};
+    require(f.begin(l1_t2, l1_base, {&l1_base, 1}) == l1_o, "fixture: live1 reuse");
+    const auto l1_ep = f.program.add(run(20'000, 18'100), {f.program.host_block(20)}, Role::Continuation);
+    f.cache.publish(f.program, l1_o, l1_ep);
+    f.cache.finish(f.program, l1_o, l1_t2, ++f.next_order);
+
+    // Live agent 2: proven at 18K (15 bytes, active) plus 25-byte fresh unproven filler = 100 full.
+    // Total proven = 25 + 35 + 15 = 75 <= 75 (3/4 cap), so dead_o is NOT demoted yet.
+    const auto l2_base = f.program.add(run(30'000, 18'000), {f.program.host_block(15)}, Role::InputReplay);
+    const auto l2_o    = f.publish(l2_base);
+    const Base l2_t2{.tokens = run(30'000, 18'500)};
+    require(f.begin(l2_t2, l2_base, {&l2_base, 1}) == l2_o, "fixture: live2 reuse");
+    const auto filler = f.program.add(run(40'000, 15'000), {f.program.host_block(25)}, Role::Continuation);
+    f.publish(filler);
+    require(f.cache.retention(dead_o).reused && f.cache.retention(l1_o).reused &&
+                f.cache.retention(l2_o).reused,
+            "fixture: all three proven conversations should still be under the 3/4 cap");
+
+    // Live agent 2 captures a 500-token Turn 2 prompt (needs 20 bytes): must evict dead_pt (older
+    // inactive proven, 27K) instead of cannibalizing live agent 1's fresh 100-token endpoint l1_ep.
+    const auto admission = f.cache.capture_admission(f.program, l2_o, l2_t2, 18'500);
+    auto decision        = f.cache.begin_reclaim(f.program, admission);
+    const auto victims =
+        f.cache.host_victims(f.program, 20, std::nullopt, {}, {}, admission, &decision);
+    require(victims && *victims == std::vector<Handle>{dead_pt},
+            "live proven continuation cannibalized another agent's fresh endpoint instead of older inactive proven history");
+}
+
 int main() {
     try {
         test_direct_victim_release_offers_the_continuation_first();
@@ -3728,6 +3893,10 @@ int main() {
         test_unproven_write_falls_back_when_only_proven_history_suffices();
         test_fresh_point_on_a_reused_owner_ages_with_the_pool();
         test_pinned_prefixes_are_not_in_the_ageing_pool();
+        test_demoted_proven_conversation_keeps_age_and_yields_to_live_agent();
+        test_demoted_conversation_revives_on_reuse();
+        test_multiple_demoted_entries_combine_when_larger_fresh_unproven_exists();
+        test_live_proven_continuation_displaces_older_inactive_proven_before_fresh_endpoint();
         test_reclaim_pricing_cap_stops_a_long_search_once_an_action_is_found();
         test_reclaim_pricing_cap_bounds_the_first_search();
         test_reclaim_pricing_cap_reprices_before_releasing_proven_history();

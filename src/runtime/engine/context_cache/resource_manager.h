@@ -356,8 +356,9 @@ public:
                 if (auto* owner = find_owner(choice.owner)) {
                     priority        = {.reused = true, .last_demand = used_at};
                     proven_frontier = choice.source.reused_tokens;
-                    // A hit revives a superseded branch into ordinary ranking.
+                    // A hit revives a superseded or demoted branch into ordinary ranking.
                     owner->superseded = false;
+                    owner->demoted    = false;
                     // Consuming a branch replaces its proof. A shallower independent
                     // Fork has its own new evidence and leaves its donor's pair intact.
                     if (choice.take_over || proven_frontier >= owner->proven_frontier) {
@@ -367,6 +368,7 @@ public:
                     if (choice.take_over) { token = owner->token; }
                 } else if (auto* shared = find_shared(choice.shared_entry)) {
                     shared->priority = {.reused = true, .last_demand = used_at};
+                    shared->demoted  = false;
                 }
             }
             if (!token) {
@@ -381,6 +383,7 @@ public:
                     }
                     parent->priority   = {};
                     parent->superseded = true;
+                    parent->demoted    = false;
                 }
                 token = ++ordinal_;
                 owners_.push_back({.token           = token,
@@ -426,6 +429,7 @@ public:
                 (!owner->priority.reused || observed.last_demand > owner->priority.last_demand)) {
                 owner->priority        = observed;
                 owner->proven_frontier = summary.frontier;
+                owner->demoted         = false;
             }
             if (std::none_of(owner->points.begin(), owner->points.end(),
                              [&](const auto& p) { return p.handle == handle; })) {
@@ -787,9 +791,11 @@ public:
             const auto host_rank = rank_action(program, *victims, host_facts, units, evaluation);
             rank.loss            = host_rank.loss;
             rank.waiting         = host_rank.waiting;
-            // Preserving a superseded branch is not itself evict-first work when it would
-            // displace other Host history.
+            // Preserving a superseded or demoted branch is not itself evict-first work when it
+            // would displace other Host history.
             rank.superseded = rank.superseded && (victims->empty() || host_rank.superseded);
+            rank.demoted    = rank.demoted &&
+                           (victims->empty() || host_rank.superseded || host_rank.demoted);
             rank.order      = std::max(rank.order, host_rank.order);
             if (host_rank.priority.reused &&
                 (!rank.priority.reused || host_rank.priority.last_demand > rank.priority.last_demand)) {
@@ -1272,6 +1278,9 @@ private:
         // A later request rewrote this dialogue below every point and continues as a new
         // owner. Its points stay usable (a retry of the old branch revives it) but go first.
         bool superseded = false;
+        // Set when balance_reused() drops protection (the oldest proven entry pushed past the
+        // 3/4 cap); cleared on reuse.
+        bool demoted = false;
         std::optional<SessionKey> session;
         std::vector<Point> points;
     };
@@ -1387,12 +1396,65 @@ private:
         });
     }
 
+    // A checkpoint whose every catalog holder lost protection in balance_reused(), with no waiting
+    // reader. Unlike a fresh unproven entry, it already sat through the proven tier's 3/4 LRU
+    // and was pushed out by newer proven history, so any live write may displace it at zero loss
+    // (behind superseded branches, ahead of fresh unproven history, oldest last-demand first).
+    [[nodiscard]] bool demoted_only(Handle handle) const {
+        bool held = false;
+        for (const auto& owner : owners_) {
+            for (const auto& point : owner.points) {
+                if (point.handle != handle) { continue; }
+                if (!owner.demoted) { return false; }
+                held = true;
+            }
+        }
+        for (const auto& entry : shared_) {
+            if (entry.handle != handle) { continue; }
+            if (!entry.demoted) { return false; }
+            held = true;
+        }
+        for (const auto& waiting : waiting_) {
+            if (contains(waiting.held, handle)) { return false; }
+        }
+        return held;
+    }
+
+    [[nodiscard]] bool demoted_only(std::span<const Handle> handles) const {
+        return !handles.empty() && std::all_of(handles.begin(), handles.end(), [&](auto handle) {
+            return superseded_only(handle) || demoted_only(handle);
+        });
+    }
+
+    // True when any currently active request's owner holds a checkpoint in `handles`.
+    [[nodiscard]] bool has_active_owner(std::span<const Handle> handles) const {
+        for (const auto& owner : owners_) {
+            if (!owner.active) { continue; }
+            for (const auto& point : owner.points) {
+                if (contains(handles, point.handle)) { return true; }
+            }
+        }
+        return false;
+    }
+
+    // True when a live, proven continuation (`admission->priority.reused`) is considering an
+    // older, inactive proven entry (`victim.last_demand < admission->priority.last_demand`).
+    [[nodiscard]] bool older_inactive_proven(std::span<const Handle> sources,
+                                             CacheRetentionPriority victim,
+                                             const std::optional<Admission>& admission) const {
+        return admission && admission->base && admission->priority.reused &&
+               !admission->demand.reused && victim.reused &&
+               victim.last_demand < admission->priority.last_demand &&
+               !has_active_owner(sources);
+    }
+
     struct Shared {
         Handle handle;
         std::uint64_t ordinal;
         CacheRetentionPriority priority;
         std::uint64_t retained_at;
         bool pinned = false;
+        bool demoted = false;
         std::uint64_t since = 0; // as Point::since
     };
 
@@ -1558,15 +1620,24 @@ private:
             for (const auto handle : waiting.held) { add(handle, {}, waiting.request); }
         }
         std::erase_if(ranked, [&](const auto& entry) { return pinned(entry.handle); });
-        std::vector<Handle> superseded;
+        std::vector<Handle> superseded, demoted;
         for (const auto& entry : ranked) {
-            if (superseded_only(entry.handle)) { superseded.push_back(entry.handle); }
+            if (superseded_only(entry.handle)) {
+                superseded.push_back(entry.handle);
+            } else if (demoted_only(entry.handle)) {
+                demoted.push_back(entry.handle);
+            }
         }
         std::stable_sort(ranked.begin(), ranked.end(), [&](const auto& a, const auto& b) {
             const bool left  = contains(superseded, a.handle),
                        right = contains(superseded, b.handle);
             if (left != right) { return left; }
             if (a.priority.reused != b.priority.reused) { return !a.priority.reused; }
+            if (!a.priority.reused) {
+                const bool left_dem  = contains(demoted, a.handle),
+                           right_dem = contains(demoted, b.handle);
+                if (left_dem != right_dem) { return left_dem; }
+            }
             return (a.priority.reused ? a.priority.last_demand : a.age) <
                    (b.priority.reused ? b.priority.last_demand : b.age);
         });
@@ -1626,6 +1697,7 @@ private:
     struct ActionFacts {
         CacheRetentionPriority priority;
         bool superseded   = false;
+        bool demoted      = false;
         std::size_t order = 0;
         std::optional<std::vector<Handle>> kept;
         std::optional<std::uint64_t> loss;
@@ -1918,8 +1990,10 @@ private:
     [[nodiscard]] ActionFacts action_facts(Program& program, std::span<const Handle> sources,
                                            const ReclaimCursor& cursor,
                                            const Evaluation& evaluation) const {
+        const bool sup = superseded_only(sources);
         ActionFacts facts{.priority   = action_priority(program, sources, cursor, evaluation),
-                          .superseded = superseded_only(sources)};
+                          .superseded = sup,
+                          .demoted    = !sup && demoted_only(sources)};
         if (!sources.empty()) {
             for (std::size_t i = 0; i < cursor.victims.size(); ++i) {
                 if (contains(sources, cursor.victims[i].handle)) { facts.order = i; }
@@ -1931,6 +2005,7 @@ private:
     struct ActionRank {
         CacheRetentionPriority priority;
         bool superseded       = false;
+        bool demoted          = false;
         std::uint64_t loss    = 0;
         std::uint64_t units   = 0;
         std::size_t order     = 0;
@@ -1940,10 +2015,11 @@ private:
     [[nodiscard]] ActionRank rank_action(Program& program, std::span<const Handle> sources,
                                          ActionFacts& facts, std::uint64_t units,
                                          Evaluation& evaluation, bool preserving = false) const {
-        // Superseded history is evict-first at zero loss, also as a demotion's Host victims.
+        // Superseded and balance_reused()-demoted history are evict-first at zero loss.
         return {.priority   = facts.priority,
                 .superseded = facts.superseded,
-                .loss       = preserving || facts.superseded
+                .demoted    = facts.demoted,
+                .loss       = preserving || facts.superseded || facts.demoted
                                   ? 0
                                   : action_loss(program, sources, facts, evaluation),
                 .units      = units,
@@ -1955,6 +2031,7 @@ private:
         if (bool(left.waiting) != bool(right.waiting)) { return !left.waiting; }
         if (left.waiting != right.waiting) { return left.waiting > right.waiting; }
         if (left.superseded != right.superseded) { return left.superseded; }
+        if (left.demoted != right.demoted) { return left.demoted; }
         if (left.priority.reused != right.priority.reused) { return !left.priority.reused; }
         if (left.priority.reused && left.priority.last_demand != right.priority.last_demand) {
             return left.priority.last_demand < right.priority.last_demand;
@@ -2027,9 +2104,18 @@ private:
                               victim.last_demand >= admission->priority.last_demand)) {
             return false;
         }
-        // A superseded branch is evict-first: its loss does not count against a new write.
-        const auto loss =
-            preserving || facts.superseded ? 0 : action_loss(program, removed, facts, evaluation);
+        // A superseded branch, a stale proven entry demoted by balance_reused(), or an older
+        // inactive proven entry displaced by a newer live proven continuation is evict-first:
+        // its loss does not count against the live continuation's incremental turn/endpoint gain.
+        // Aged unproven entries fade consistently with unproven_write_victims().
+        std::uint64_t loss =
+            preserving || facts.superseded || facts.demoted ||
+                    older_inactive_proven(removed, victim, admission)
+                ? 0
+                : action_loss(program, removed, facts, evaluation);
+        if (loss > 0 && admission->base && !admission->demand.reused && !victim.reused) {
+            loss = unproven_claim(removed, loss);
+        }
         // This outer budget also covers Host victims of a preservation transfer. A hot
         // migration source cannot lend its permissions to the capture that requested space.
         if (cursor.gain_limit && (cursor.sacrificed >= *cursor.gain_limit ||
@@ -2155,42 +2241,52 @@ private:
         struct Choice {
             std::size_t action;
             bool superseded;
+            bool demoted;
+            bool older_proven;
             std::uint64_t waiting;
             std::uint64_t value;
             std::size_t order;
         };
-        // The actions this write may take: unproven history it may revoke. When none of them
-        // frees enough alone (only proven or protected history does), a combination might, so
-        // the caller's search decides.
+        // The actions this write may take: unproven history it may revoke, plus older inactive
+        // proven history when the writer itself is a live proven continuation. When none of them
+        // frees enough alone, a combination might, so the caller's search decides.
         struct Eligible {
             std::size_t action;
             ActionFacts facts;
+            bool older_proven = false;
         };
         std::vector<Eligible> eligible;
         bool alone = false;
+        const std::optional<Admission> adm_opt(admission);
         for (std::size_t i = 0; i < actions.size(); ++i) {
             const auto& sources = actions[i].sources;
             if (!may_revoke(sources, cursor.rights)) { continue; }
             auto facts = action_facts(program, sources, cursor, evaluation);
-            if (facts.priority.reused) { continue; } // proven history: never for an unproven write
+            const bool older = older_inactive_proven(sources, facts.priority, adm_opt);
+            if (facts.priority.reused && !older) { continue; }
             alone = alone || actions[i].released.host_bytes >= required;
-            eligible.push_back({i, std::move(facts)});
+            eligible.push_back({i, std::move(facts), older});
         }
         if (!alone) { return std::nullopt; }
         std::vector<Choice> choices;
-        for (auto& [i, facts] : eligible) {
+        std::size_t affordable_bytes = 0;
+        for (auto& [i, facts, older] : eligible) {
             const auto& sources = actions[i].sources;
-            if (actions[i].released.host_bytes < required) { continue; }
             const auto value =
-                facts.superseded
+                facts.superseded || facts.demoted || older
                     ? 0
                     : unproven_claim(sources, action_loss(program, sources, facts, evaluation));
             if (value >= claim) { continue; }
-            choices.push_back({i, facts.superseded, waiting_ticket(sources), value, facts.order});
+            affordable_bytes += actions[i].released.host_bytes;
+            if (actions[i].released.host_bytes < required) { continue; }
+            choices.push_back({i, facts.superseded, facts.demoted, older, waiting_ticket(sources),
+                               value, facts.order});
         }
         std::sort(choices.begin(), choices.end(), [](const Choice& a, const Choice& b) {
             if (bool(a.waiting) != bool(b.waiting)) { return !a.waiting; }
             if (a.superseded != b.superseded) { return a.superseded; }
+            if (a.demoted != b.demoted) { return a.demoted; }
+            if (a.older_proven != b.older_proven) { return a.older_proven; }
             if (a.value != b.value) { return a.value < b.value; }
             return a.order < b.order;
         });
@@ -2203,6 +2299,10 @@ private:
                     std::vector<Handle>(sources.begin(), sources.end()));
             }
         }
+        // When no single affordable action suffices, a combination of smaller affordable actions
+        // (e.g. multiple demoted or superseded entries) may still free enough: leave it to the
+        // caller's batch/greedy search instead of refusing outright.
+        if (affordable_bytes >= required) { return std::nullopt; }
         using Refused = std::optional<std::vector<Handle>>;
         return std::optional<Refused>(Refused{}); // refused
     }
@@ -2252,7 +2352,7 @@ private:
         }
         notify_releasing(program, handles);
         const auto loss =
-            cursor.gain_limit && !superseded_only(handles)
+            cursor.gain_limit && !superseded_only(handles) && !demoted_only(handles)
                 ? (quoted_loss
                        ? *quoted_loss
                        : stored_loss(handles, program.checkpoint_recovery_loss(
@@ -2613,29 +2713,25 @@ private:
         struct ProtectedEntry {
             CacheRetentionPriority* priority;
             std::uint64_t* retained_at;
+            bool* demoted;
             std::uint64_t ordinal;
             std::vector<Handle> handles;
             std::optional<std::array<std::uint64_t, 4>> footprint;
-            std::vector<std::uint64_t*> since; // restarted when the entry loses protection
         };
 
         std::vector<ProtectedEntry> entries;
         for (auto& owner : owners_) {
             if (!owner.priority.reused) { continue; }
             std::vector<Handle> handles;
-            std::vector<std::uint64_t*> since;
             handles.reserve(owner.points.size());
-            for (auto& point : owner.points) {
-                handles.push_back(point.handle);
-                since.push_back(&point.since);
-            }
-            entries.push_back({&owner.priority, &owner.retained_at, owner.token, std::move(handles),
-                               std::nullopt, std::move(since)});
+            for (auto& point : owner.points) { handles.push_back(point.handle); }
+            entries.push_back({&owner.priority, &owner.retained_at, &owner.demoted, owner.token,
+                               std::move(handles), std::nullopt});
         }
         for (auto& shared : shared_) {
             if (shared.priority.reused && !shared.pinned) {
-                entries.push_back({&shared.priority, &shared.retained_at, shared.ordinal,
-                                   {shared.handle}, std::nullopt, {&shared.since}});
+                entries.push_back({&shared.priority, &shared.retained_at, &shared.demoted,
+                                   shared.ordinal, {shared.handle}, std::nullopt});
             }
         }
         if (entries.empty()) { return; }
@@ -2684,9 +2780,12 @@ private:
             }
             if (!demote) { return; }
             demote->priority->reused = false;
-            *demote->retained_at     = ++clock_;
-            // It re-enters the unproven pool as new: its claim fades from now (unproven_claim).
-            for (auto* since : demote->since) { *since = unproven_turnovers_; }
+            *demote->demoted         = true;
+            // Preserve the entry's last-use recency (and its points' original `since` ages)
+            // instead of treating a stale demoted conversation as brand new.
+            if (demote->priority->last_demand) {
+                *demote->retained_at = demote->priority->last_demand;
+            }
         }
     }
 
